@@ -120,6 +120,29 @@ def test_telegram_status_suppresses_auxiliary_and_retry_noise():
         assert _prepare_gateway_status_message(Platform.TELEGRAM, "warn", message) is None
 
 
+def test_final_response_strips_embedded_routine_compression_statuses():
+    """Delegated status output must not leak through the final reply path."""
+    response = (
+        "Werk loopt door.\n"
+        "🗜️ Compacting context — summarizing earlier conversation so I can continue...\n"
+        "⚠️  Session compressed 4 times — accuracy may degrade. Consider /new to start fresh.\n"
+        "Resultaat is opgeslagen."
+    )
+
+    assert _sanitize_gateway_final_response(Platform.TELEGRAM, response) == (
+        "Werk loopt door.\nResultaat is opgeslagen."
+    )
+
+
+def test_final_response_keeps_embedded_compression_failure_notice():
+    """A real blocked-overflow warning still requires user visibility."""
+    warning = CONTEXT_OVERFLOW_BLOCKED_WARNING_TEMPLATE.format(
+        tokens=310_480, threshold=300_000, reason="ineffective"
+    )
+
+    assert _sanitize_gateway_final_response(Platform.TELEGRAM, warning) == warning
+
+
 def test_programmatic_surfaces_keep_raw_status():
     """Programmatic surfaces (local/api/webhook) must keep raw diagnostics.
 

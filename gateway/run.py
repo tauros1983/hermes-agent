@@ -750,6 +750,21 @@ def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
         return ""
 
     redacted = _redact_gateway_user_facing_secrets(str(text))
+
+    # A delegated agent can occasionally include its lifecycle/status stream in
+    # the final report instead of emitting it through status_callback.  Apply
+    # the same chat-noise policy line-by-line here so routine compaction chatter
+    # remains background-only regardless of which transport path carried it.
+    # Do not match failure-class warnings or manual /compress feedback: those do
+    # not match _TELEGRAM_NOISY_STATUS_RE and must remain visible.
+    filtered_lines = [
+        line
+        for line in redacted.splitlines()
+        if not _TELEGRAM_NOISY_STATUS_RE.search(line.strip())
+    ]
+    redacted = "\n".join(filtered_lines).strip()
+    if not redacted:
+        return ""
     if _looks_like_gateway_provider_error(redacted):
         return _gateway_provider_error_reply(redacted)
     return redacted
