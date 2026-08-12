@@ -744,6 +744,11 @@ def _rpc_server_loop(
                 # Dispatch through the standard tool handler.
                 # Suppress stdout/stderr from internal tool handlers so
                 # their status prints don't leak into the CLI spinner.
+                # Silencing is THREAD-SCOPED: reassigning the process-global
+                # sys.stdout here raced with concurrent dispatches (each saved
+                # the other's devnull as "the real stream", then restored an
+                # already-closed file), permanently breaking every later
+                # print() in the agent loop. See #55769 / #55925.
                 try:
                     with thread_scoped_silence():
                         result = handle_function_call(
@@ -1018,7 +1023,9 @@ def _rpc_poll_loop(
                         for param in _TERMINAL_BLOCKED_PARAMS:
                             tool_args.pop(param, None)
 
-                    # Dispatch through the standard tool handler
+                    # Dispatch through the standard tool handler.
+                    # Thread-scoped silencing — see the sibling dispatch site
+                    # above for why the global sys.stdout swap was unsafe.
                     try:
                         with thread_scoped_silence():
                             tool_result = handle_function_call(
