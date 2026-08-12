@@ -15,7 +15,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agent.context_compressor import ContextCompressor
-from agent.turn_context import TurnContext, build_turn_context
+from agent.turn_context import (
+    TurnContext,
+    build_turn_context,
+    compose_user_api_content,
+    strip_historical_memory_context_sidecars,
+)
 from hermes_state import SessionDB
 
 
@@ -238,6 +243,30 @@ def test_prefetch_runs_for_substantive_user_message():
     ctx = _build(agent, user_message=query)
     mm.prefetch_all.assert_called_once_with(query)
     assert ctx.ext_prefetch_cache == "REMEMBERED CONTEXT"
+
+
+def test_memory_prefetch_is_bounded_in_api_content():
+    composed = compose_user_api_content("question", "x" * 30_000, "")
+    assert composed is not None
+    assert composed.startswith("question\n\n<memory-context>")
+    assert len(composed) < 7_000
+
+
+def test_historical_memory_sidecars_are_pruned_but_current_is_preserved():
+    old_block = compose_user_api_content("old", "remembered fact", "")
+    current_block = compose_user_api_content("current", "fresh fact", "")
+    messages = [
+        {"role": "user", "content": "old", "api_content": old_block},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": "current", "api_content": current_block},
+    ]
+
+    changed, reclaimed = strip_historical_memory_context_sidecars(messages, 2)
+
+    assert changed == 1
+    assert reclaimed > 0
+    assert "api_content" not in messages[0]
+    assert messages[2]["api_content"] == current_block
 
 
 def test_turn_start_replaces_stale_parent_history_with_compression_child():

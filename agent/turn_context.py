@@ -39,8 +39,9 @@ from agent.conversation_compression import (
     recover_rotated_compression_session,
 )
 from agent.context_engine import automatic_compaction_status_message
+from agent.context_engine import sanitize_memory_context
 from agent.iteration_budget import IterationBudget
-from agent.memory_manager import build_memory_context_block
+from agent.memory_manager import build_memory_context_block, sanitize_context
 from agent.memory_provider import is_trivial_prompt
 from agent.model_metadata import (
     estimate_messages_tokens_rough,
@@ -75,7 +76,13 @@ def compose_user_api_content(
         return None
     injections = []
     if ext_prefetch_cache:
-        fenced = build_memory_context_block(ext_prefetch_cache)
+        # External recall can be tens of thousands of characters. It is
+        # ephemeral turn context, so bound it just like the context-engine
+        # egress path instead of duplicating an unbounded block into every
+        # persisted user-message sidecar.
+        fenced = build_memory_context_block(
+            sanitize_memory_context(ext_prefetch_cache)
+        )
         if fenced:
             injections.append(fenced)
     if plugin_user_context:
@@ -83,6 +90,35 @@ def compose_user_api_content(
     if not injections:
         return None
     return content + "\n\n" + "\n\n".join(injections)
+
+
+def strip_historical_memory_context_sidecars(
+    messages: List[Any], current_turn_user_idx: int
+) -> tuple[int, int]:
+    """Remove duplicated recall blocks from historical API sidecars.
+
+    Persistent memory is freshly recalled for the current turn. Replaying the
+    same 20-30KB ``<memory-context>`` block on every older user message adds no
+    current information and can make an otherwise compressible session larger
+    than the provider limit. Keep any non-memory plugin context in the sidecar;
+    drop it entirely when the cleaned value equals the stored message content.
+    """
+    changed = 0
+    reclaimed = 0
+    for idx, msg in enumerate(messages):
+        if idx == current_turn_user_idx or not isinstance(msg, dict):
+            continue
+        sidecar = msg.get("api_content")
+        if not isinstance(sidecar, str) or "<memory-context>" not in sidecar.lower():
+            continue
+        cleaned = sanitize_context(sidecar).rstrip()
+        reclaimed += max(0, len(sidecar) - len(cleaned))
+        if cleaned == str(msg.get("content", "")).rstrip():
+            msg.pop("api_content", None)
+        else:
+            msg["api_content"] = cleaned
+        changed += 1
+    return changed, reclaimed
 
 
 def substitute_api_content(api_msg: Dict[str, Any]) -> Optional[str]:
@@ -750,6 +786,21 @@ def build_turn_context(
         # fresh staged input.
         if not isinstance(pending_cli_message, dict) or pending_cli_message.get("_db_persisted"):
             agent._pending_cli_user_message = None
+
+    # Historical Hindsight recall belongs to the turn on which it was fetched,
+    # but need not be replayed forever. Remove duplicated fenced blocks before
+    # the preflight estimator/compressor sees the history; the current turn is
+    # composed later and remains fully memory-informed.
+    _sidecars_pruned, _sidecar_chars_reclaimed = (
+        strip_historical_memory_context_sidecars(messages, current_turn_user_idx)
+    )
+    if _sidecars_pruned:
+        logger.info(
+            "Pruned historical memory-context sidecars: messages=%d chars=%d session=%s",
+            _sidecars_pruned,
+            _sidecar_chars_reclaimed,
+            agent.session_id or "none",
+        )
 
     # ── Idle-triggered compaction (opt-in; ``idle_compact_after_seconds``) ──
     # When a session resumes after a long idle gap, compact the accumulated
