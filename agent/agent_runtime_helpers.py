@@ -3115,6 +3115,31 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
                 return s[: -len(suffix)].rstrip("_-")
         return None
 
+    def _strip_namespace_suffix(s: str) -> str | None:
+        """Drop a client namespace suffix such as the IDE surface's ``_ide``.
+
+        Some clients present tools under a namespaced name (``todo`` ->
+        ``todo_ide``) while the registry only holds the bare name, so every
+        such call was rejected as a non-existent tool -- and three of them in
+        one turn trip the invalid-call strike budget and abort the run.
+
+        Before this, survival depended on the fuzzy fallback: ``terminal_ide``
+        cleared difflib's 0.7 cutoff and was repaired, ``todo_ide`` did not and
+        died. Same mistake, different outcome purely by name length. Stripping
+        the suffix explicitly makes the behaviour uniform.
+
+        Only ever used as a *candidate*: the caller checks the exact name
+        first, so a tool genuinely called ``configure_ide`` is never shadowed.
+        """
+        lc = s.lower()
+        for suffix in ("_ide", "-ide"):
+            if lc.endswith(suffix):
+                stripped = s[: -len(suffix)].rstrip("_-")
+                # Guard against the suffix being the entire name ("_ide"),
+                # which would otherwise yield "" and fuzzy-match anything.
+                return stripped or None
+        return None
+
     # Cheap fast-paths first — these cover the common case.
     lowered = tool_name.lower()
     if lowered in agent.valid_tool_names:
@@ -3126,14 +3151,17 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
     # Build the full candidate set for class-like emissions.
     cands: set[str] = {tool_name, lowered, normalized, _camel_snake(tool_name)}
     # Strip trailing tool-suffix up to twice — TodoTool_tool needs it.
+    # The namespace suffix is stripped in the same passes so the two compose
+    # (``TodoTool_ide`` -> ``TodoTool`` -> ``todo``) and so a doubled emission
+    # like ``todo_ide_ide`` reduces all the way.
     for _ in range(2):
         extra: set[str] = set()
         for c in cands:
-            stripped = _strip_tool_suffix(c)
-            if stripped:
-                extra.add(stripped)
-                extra.add(_norm(stripped))
-                extra.add(_camel_snake(stripped))
+            for stripped in (_strip_tool_suffix(c), _strip_namespace_suffix(c)):
+                if stripped:
+                    extra.add(stripped)
+                    extra.add(_norm(stripped))
+                    extra.add(_camel_snake(stripped))
         cands |= extra
 
     for c in cands:
